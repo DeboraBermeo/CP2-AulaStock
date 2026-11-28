@@ -1,0 +1,46 @@
+# Blueprint de Render: dos servicios web (variantes A y B) construidos desde
+# el MISMO repositorio y el MISMO Dockerfile. Solo cambia PRODUCT_VARIANT.
+# El despliegue NO es automático desde Render: lo dispara GitHub Actions
+# (job deploy-render) únicamente cuando las pruebas y la construcción pasan.
+databases:
+  - name: aulastock-db
+    databaseName: aulastock
+    user: aulastock
+    plan: free
+
+services:
+  - type: web
+    name: aulastock-a
+    runtime: docker
+    plan: free
+    branch: main
+    autoDeployTrigger: off
+    healthCheckPath: /health/
+    envVars:
+      - key: PRODUCT_VARIANT
+        value: A
+      - key: DJANGO_SECRET_KEY
+        generateValue: true
+      - key: DATABASE_URL
+        fromDatabase:
+          name: aulastock-db
+          property: connectionString
+
+  - type: web
+    name: aulastock-b
+    runtime: docker
+    plan: free
+    branch: main
+    autoDeployTrigger: off
+    healthCheckPath: /health/
+    envVars:
+      - key: PRODUCT_VARIANT
+        value: B
+      - key: LOW_STOCK_THRESHOLD
+        value: "5"
+      - key: DJANGO_SECRET_KEY
+        generateValue: true
+      - key: DATABASE_URL
+        fromDatabase:
+          name: aulastock-db
+          property: connectionString

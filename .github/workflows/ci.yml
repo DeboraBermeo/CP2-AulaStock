@@ -1,0 +1,243 @@
+name: AulaStock CI CD
+
+on:
+  push:
+    branches: [main, develop, 'feature/**', 'fix/**']
+    tags: ['v*.*.*']
+  pull_request:
+    branches: [main, develop]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # 1. Valida el modelo de características antes de gastar tiempo en pruebas.
+  validate:
+    runs-on: ubuntu-latest
+    env:
+      DJANGO_SECRET_KEY: ci-only-key-not-for-production
+      POSTGRES_PASSWORD: unused
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Validar variantes contra el modelo de características
+        run: |
+          python manage.py validar_variantes | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Verificar que cada variante arranca
+        run: |
+          for v in A B; do PRODUCT_VARIANT=$v python manage.py check; done
+
+  # 2. Pruebas automatizadas con PostgreSQL real, una vez por variante.
+  test:
+    needs: validate
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [A, B]
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: aulastock
+          POSTGRES_USER: aulastock
+          POSTGRES_PASSWORD: ci-only-password
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U aulastock -d aulastock"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      DJANGO_SECRET_KEY: ci-only-key-not-for-production
+      POSTGRES_DB: aulastock
+      POSTGRES_USER: aulastock
+      POSTGRES_PASSWORD: ci-only-password
+      POSTGRES_HOST: 127.0.0.1
+      PRODUCT_VARIANT: ${{ matrix.variant }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Verificar configuración y migraciones
+        run: |
+          python manage.py check
+          python manage.py makemigrations --check --dry-run
+      - name: Pruebas con PostgreSQL
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p artifacts
+          python manage.py test --verbosity 2 2>&1 | tee artifacts/tests-${{ matrix.variant }}.txt
+      - name: Resumen de pruebas
+        if: always()
+        shell: bash
+        run: |
+          echo "### Variante ${{ matrix.variant }}" >> "$GITHUB_STEP_SUMMARY"
+          tail -n 4 artifacts/tests-${{ matrix.variant }}.txt >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tests-${{ matrix.variant }}-${{ github.sha }}
+          path: artifacts/tests-${{ matrix.variant }}.txt
+
+  # 3. Construye una sola imagen (sirve para A y B) y la publica como artefacto.
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Construir y exportar imagen
+        run: |
+          mkdir -p artifacts
+          VERSION=$(cat VERSION)
+          docker build -t aulastock:${{ github.sha }} -t aulastock:$VERSION .
+          docker save aulastock:${{ github.sha }} -o artifacts/aulastock-image.tar
+          sha256sum artifacts/aulastock-image.tar > artifacts/aulastock-image.tar.sha256
+          echo "Imagen aulastock:${{ github.sha }} (versión $VERSION)" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image-${{ github.sha }}
+          path: artifacts/*
+          retention-days: 7
+
+  # 4. Despliegue de prueba (staging) en el runner: misma imagen, ambas variantes.
+  deploy-staging:
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [A, B]
+    env:
+      APP_IMAGE: aulastock:${{ github.sha }}
+      PRODUCT_VARIANT: ${{ matrix.variant }}
+      DJANGO_SECRET_KEY: local-runner-key-not-for-production
+      POSTGRES_PASSWORD: local-runner-password
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: image-${{ github.sha }}
+          path: artifacts
+      - name: Verificar y cargar imagen
+        run: |
+          sha256sum -c artifacts/aulastock-image.tar.sha256
+          docker load -i artifacts/aulastock-image.tar
+      - name: Desplegar en carpeta externa y comprobar respuesta
+        shell: bash
+        run: |
+          DEPLOY_DIR="$RUNNER_TEMP/aulastock-deploy"
+          mkdir -p "$DEPLOY_DIR" "$GITHUB_WORKSPACE/evidence"
+          cp docker-compose.yml "$DEPLOY_DIR/"
+          cd "$DEPLOY_DIR"
+          docker compose up -d --no-build --wait --wait-timeout 180
+          docker compose exec -T web python manage.py seed_demo
+          curl --fail -s http://127.0.0.1:8000/health/ | tee "$GITHUB_WORKSPACE/evidence/health-${PRODUCT_VARIANT}.json"
+          grep -q "\"variant\": \"${PRODUCT_VARIANT}\"" "$GITHUB_WORKSPACE/evidence/health-${PRODUCT_VARIANT}.json"
+          curl --fail -s http://127.0.0.1:8000/ -o "$GITHUB_WORKSPACE/evidence/home-${PRODUCT_VARIANT}.html"
+          docker compose ps > "$GITHUB_WORKSPACE/evidence/containers-${PRODUCT_VARIANT}.txt"
+      - name: Recoger logs y detener contenedores
+        if: always()
+        shell: bash
+        run: |
+          DEPLOY_DIR="$RUNNER_TEMP/aulastock-deploy"
+          mkdir -p evidence
+          if [ -f "$DEPLOY_DIR/docker-compose.yml" ]; then
+            docker compose -f "$DEPLOY_DIR/docker-compose.yml" logs > "evidence/compose-${PRODUCT_VARIANT}.log" 2>&1
+            docker compose -f "$DEPLOY_DIR/docker-compose.yml" down
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: deploy-staging-${{ matrix.variant }}-${{ github.sha }}
+          path: evidence/
+
+  # 5. Despliegue continuo en Render: solo push a main y solo si todo lo anterior pasó.
+  deploy-render:
+    needs: deploy-staging
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [A, B]
+    environment:
+      name: render-${{ matrix.variant }}
+      url: ${{ vars[format('RENDER_URL_{0}', matrix.variant)] }}
+    env:
+      DEPLOY_HOOK: ${{ secrets[format('RENDER_DEPLOY_HOOK_{0}', matrix.variant)] }}
+      APP_URL: ${{ vars[format('RENDER_URL_{0}', matrix.variant)] }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Disparar despliegue en Render
+        shell: bash
+        run: |
+          if [ -z "$DEPLOY_HOOK" ]; then
+            echo "::error::Falta el secreto RENDER_DEPLOY_HOOK_${{ matrix.variant }}"
+            exit 1
+          fi
+          curl --fail -s -X POST "$DEPLOY_HOOK"
+          echo "Despliegue solicitado para la variante ${{ matrix.variant }} (commit ${{ github.sha }})" >> "$GITHUB_STEP_SUMMARY"
+      - name: Esperar a que la nueva versión responda
+        if: env.APP_URL != ''
+        shell: bash
+        run: |
+          EXPECTED=$(cat VERSION)
+          for i in $(seq 1 40); do
+            BODY=$(curl -s --max-time 20 "$APP_URL/health/" || true)
+            echo "Intento $i: $BODY"
+            if echo "$BODY" | grep -q '"status": "ok"' \
+               && echo "$BODY" | grep -q "\"version\": \"$EXPECTED\"" \
+               && echo "$BODY" | grep -q "\"variant\": \"${{ matrix.variant }}\""; then
+              echo "Variante ${{ matrix.variant }} v$EXPECTED en línea: $APP_URL" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "::error::Render no respondió con la versión $EXPECTED a tiempo"
+          exit 1
+
+  # 6. Release: al empujar un tag vX.Y.Z que coincide con el archivo VERSION.
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Comprobar que el tag coincide con VERSION
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          FILE="$(cat VERSION)"
+          if [ "$TAG" != "$FILE" ]; then
+            echo "::error::El tag v$TAG no coincide con VERSION ($FILE)"
+            exit 1
+          fi
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: tests-*-${{ github.sha }}
+          path: release
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: image-${{ github.sha }}
+          path: release
+      - name: Publicar release en GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          awk "/^## \[${GITHUB_REF_NAME#v}\]/{f=1;next} /^## \[/{f=0} f" CHANGELOG.md > notas.md
+          gh release create "$GITHUB_REF_NAME" release/* \
+            --title "AulaStock $GITHUB_REF_NAME" --notes-file notas.md
