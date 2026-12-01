@@ -165,8 +165,14 @@ jobs:
 
   # 5. Despliegue continuo en Render: solo push a main y solo si todo lo anterior pasó.
   deploy-render:
-    needs: deploy-staging
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [validate, test, build, deploy-staging]
+    if: >-
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' &&
+      needs.validate.result == 'success' &&
+      needs.test.result == 'success' &&
+      needs.build.result == 'success' &&
+      needs.deploy-staging.result == 'success'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -187,10 +193,13 @@ jobs:
             echo "::error::Falta el secreto RENDER_DEPLOY_HOOK_${{ matrix.variant }}"
             exit 1
           fi
+          if [ -z "$APP_URL" ]; then
+            echo "::error::Falta la variable RENDER_URL_${{ matrix.variant }}"
+            exit 1
+          fi
           curl --fail -s -X POST "$DEPLOY_HOOK"
           echo "Despliegue solicitado para la variante ${{ matrix.variant }} (commit ${{ github.sha }})" >> "$GITHUB_STEP_SUMMARY"
       - name: Esperar a que la nueva versión responda
-        if: env.APP_URL != ''
         shell: bash
         run: |
           EXPECTED=$(cat VERSION)
