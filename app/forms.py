@@ -5,4 +5,4 @@ class EquipoForm(forms.ModelForm):
         model = Equipo
         fields = ['codigo', 'nombre', 'categoria', 'cantidad']
     def clean_codigo(self):
-        return self.cleaned_data['codigo'].strip()
+        return self.cleaned_data['codigo'].strip().upper()
